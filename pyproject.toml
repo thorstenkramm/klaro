@@ -7,7 +7,7 @@ name = "klaro"
 version = "0.0.0.dev0"
 description = "Pushover questionnaires with structured answer back-channel"
 readme = "README.md"
-requires-python = ">=3.11"
+requires-python = ">=3.11.5"
 license = "MIT"
 authors = [{ name = "Thorsten Kramm" }]
 dependencies = [
