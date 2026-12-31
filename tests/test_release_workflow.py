@@ -42,8 +42,10 @@ def test_publish_uses_only_tested_archive_and_provenance() -> None:
         assert not any("checkout@" in step.get("uses", "") for step in steps)
     assert jobs["attest"]["steps"][-1]["with"]["subject-path"] == "release/*.tar.gz"
     publish = jobs["publish"]["steps"][-1]["run"]
-    assert 'gh release create "$RELEASE_TAG" "${archive[0]}"' in publish
-    assert "--draft=false" in publish
+    draft = publish.index("arguments=(--draft --verify-tag --generate-notes)")
+    create = publish.index('gh release create "$RELEASE_TAG" "${archive[0]}" "${arguments[@]}"')
+    assert draft < create < publish.index('gh release edit "$RELEASE_TAG" --draft=false')
+    assert "arguments+=(--latest)" in publish
     assert "--prerelease --latest=false" in publish
 
 

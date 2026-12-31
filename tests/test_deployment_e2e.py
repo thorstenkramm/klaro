@@ -17,6 +17,8 @@ from pathlib import Path
 
 import pytest
 import requests
+from packaging.requirements import Requirement
+from packaging.utils import canonicalize_name
 
 from tests.process_helpers import stop_process_group
 
@@ -31,6 +33,9 @@ UNIT = Path("/etc/systemd/system/klaro.service")
 PYTHON = STATE / "venv/bin/python"
 URL = "http://127.0.0.1:3344"
 CADDY_URL = "http://localhost:8080"
+# systemd-analyze security score of the shipped unit, measured on ubuntu-24.04 (systemd 255)
+# in release run 41230844307 for v0.1.0.
+MAX_EXPOSURE = 1.8
 CADDY_IMAGE = "caddy:2.10.2@sha256:c3d7ee5d2b11f9dc54f947f68a734c84e9c9666c92c88a7f30b9cba5da182adb"
 
 
@@ -104,7 +109,36 @@ def deployment(tmp_path_factory):
         thread.join()
 
 
-def test_manual_cold_start_and_permissions(deployment: str, tmp_path: Path) -> None:
+def tree_state(root: Path) -> dict[str, tuple[int, int, int, int]]:
+    return {
+        str(path.relative_to(root)): (info.st_mode, info.st_uid, info.st_size, info.st_mtime_ns)
+        for path in (root, *root.rglob("*"))
+        for info in (path.lstat(),)
+    }
+
+
+@pytest.fixture(scope="module")
+def installed_tree(deployment) -> dict[str, tuple[int, int, int, int]]:
+    # Captured before any startup, so runtime setup can be compared with the extracted release.
+    return tree_state(APP)
+
+
+def test_manual_cold_start_and_permissions(
+    deployment: str, installed_tree: dict[str, tuple[int, int, int, int]], tmp_path: Path
+) -> None:
+    assert not (STATE / "venv").exists()
+    for path, owner, group, mode in (
+        (APP, "root", "root", 0o755),
+        (CONFIG_DIR, "root", "klaro", 0o750),
+        (CONFIG_DIR / "klaro.toml", "root", "klaro", 0o640),
+        (STATE, "klaro", "klaro", 0o700),
+        (STATE / "data", "klaro", "klaro", 0o700),
+    ):
+        assert (path.owner(), path.group(), stat.S_IMODE(path.stat().st_mode)) == (
+            owner,
+            group,
+            mode,
+        ), path
     with (tmp_path / "manual.log").open("w") as log:
         process = subprocess.Popen(
             ["bash", "-c", operation(deployment, "release-run")],
@@ -122,9 +156,7 @@ def test_manual_cold_start_and_permissions(deployment: str, tmp_path: Path) -> N
             lock = tomllib.loads((APP / "uv.lock").read_text())
             assert project["project"]["version"] == expected
             assert next(p for p in lock["package"] if p["name"] == "klaro")["version"] == expected
-            assert stat.S_IMODE((CONFIG_DIR / "klaro.toml").stat().st_mode) == 0o640
-            assert stat.S_IMODE(STATE.stat().st_mode) == 0o700
-            assert APP.stat().st_uid == 0
+            assert tree_state(APP) == installed_tree
         finally:
             # su starts a separate session; terminating only the outer shell's process
             # group can leave its Gunicorn serving while the systemd test starts.
@@ -134,7 +166,7 @@ def test_manual_cold_start_and_permissions(deployment: str, tmp_path: Path) -> N
 
 
 @pytest.fixture(scope="module")
-def service(deployment):
+def service(deployment, installed_tree):
     # Cold startup must work inside the sandbox, not just outside it.
     shutil.rmtree(STATE / "venv", ignore_errors=True)
     shutil.rmtree(STATE / "cache", ignore_errors=True)
@@ -144,11 +176,78 @@ def service(deployment):
     return deployment
 
 
+def main_pid() -> str:
+    return command("systemctl", "show", "-p", "MainPID", "--value", "klaro").stdout.strip()
+
+
 def test_service_one_worker_and_enabled(service) -> None:
+    assert UNIT.is_symlink()
+    assert UNIT.resolve(strict=True) == APP / "klaro.service"
     assert command("systemctl", "is-enabled", "klaro").stdout.strip() == "enabled"
-    pid = command("systemctl", "show", "-p", "MainPID", "--value", "klaro").stdout.strip()
+    pid = main_pid()
     assert command("ps", "-o", "user=", "-p", pid).stdout.strip() == "klaro"
     assert len(Path(f"/proc/{pid}/task/{pid}/children").read_text().split()) == 1
+    # The launcher execs: the supervised process is Gunicorn itself, not a shell or uv.
+    arguments = Path(f"/proc/{pid}/cmdline").read_text().split("\0")
+    assert arguments[:3] == [str(PYTHON), "-m", "gunicorn"]
+
+
+def assert_locked_runtime() -> None:
+    # Export independently from the checkout, not the bundle's generated requirements.
+    exported = command(
+        "/usr/local/bin/uv",
+        "export",
+        "--locked",
+        "--no-dev",
+        "--no-emit-project",
+        "--no-hashes",
+        "--no-header",
+        "--no-annotate",
+    )
+    markers = command(
+        str(PYTHON),
+        "-c",
+        "import json, packaging.markers as m; print(json.dumps(m.default_environment()))",
+    )
+    environment = json.loads(markers.stdout)
+    locked = {"klaro": os.environ["KLARO_RELEASE_VERSION"]}
+    for line in exported.stdout.splitlines():
+        requirement = Requirement(line)
+        if requirement.marker is None or requirement.marker.evaluate(environment):
+            (pin,) = requirement.specifier
+            assert pin.operator == "=="
+            locked[canonicalize_name(requirement.name)] = pin.version
+    listed = command(
+        "/usr/local/bin/uv", "pip", "list", "--format", "json", "--python", str(PYTHON)
+    )
+    installed = {
+        canonicalize_name(item["name"]): item["version"] for item in json.loads(listed.stdout)
+    }
+    assert installed == locked
+
+
+def test_runtime_matches_locked_requirements(service) -> None:
+    assert_locked_runtime()
+
+
+def test_stop_shuts_down_gracefully(service) -> None:
+    command("systemctl", "stop", "klaro")
+    try:
+        status = command(
+            "systemctl", "show", "-p", "Result,ExecMainCode,ExecMainStatus", "klaro"
+        ).stdout.split()
+        # CLD_EXITED (1) with status 0: Gunicorn handled SIGTERM itself and was not killed.
+        assert sorted(status) == ["ExecMainCode=1", "ExecMainStatus=0", "Result=success"]
+    finally:
+        command("systemctl", "start", "klaro")
+        ready()
+
+
+def test_runtime_setup_never_writes_application_tree(
+    service, installed_tree: dict[str, tuple[int, int, int, int]]
+) -> None:
+    assert tree_state(APP) == installed_tree
+    assert all(uid == 0 for _, uid, _, _ in installed_tree.values())
 
 
 def seed(token: str) -> None:
@@ -174,13 +273,17 @@ def test_restart_preserves_records(service) -> None:
     ready()
     assert path.read_bytes() == before
     assert requests.get(f"{URL}/{token}", timeout=3).status_code == 200
+    assert_locked_runtime()
 
 
 def test_sandbox_and_unit_validation(service) -> None:
     command("systemd-analyze", "verify", str(UNIT))
     security = command("systemd-analyze", "security", "--no-pager", "klaro.service")
     print(security.stdout)
-    pid = command("systemctl", "show", "-p", "MainPID", "--value", "klaro").stdout.strip()
+    exposure = re.search(r"Overall exposure level for klaro\.service: (\d+\.\d+)", security.stdout)
+    assert exposure is not None
+    assert float(exposure[1]) <= MAX_EXPOSURE
+    pid = main_pid()
     for directory in (APP, CONFIG_DIR):
         # Root inside the service mount namespace still cannot write through a read-only mount.
         denied = command(
