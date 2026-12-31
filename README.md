@@ -4,6 +4,17 @@ Klaro adds a short-lived questionnaire back channel to Pushover notifications. A
 browser and answers required radio and checkbox questions; the questioner retrieves or streams the structured result. No
 recipient account or application is required.
 
+> [!TIP]
+> **Answer your coding agent’s questions from your phone.** OpenCode, Codex, and Claude Code can use
+> [the Klaro coding agent guide](coding-agents.md) to send you a Pushover notification and wait for your reply.
+> No skill installation is required.
+>
+> Set `KLARO_URL` and `PUSHOVER_USER_KEY` in the agent’s environment, then paste this into your session:
+>
+> ```text
+> Ask me questions via Klaro. Follow https://raw.githubusercontent.com/thorstenkramm/klaro/main/coding-agents.md
+> ```
+
 ## API journey
 
 The examples use `https://klaro.example.com`; replace the recipient key with your 30-character Pushover user or group
